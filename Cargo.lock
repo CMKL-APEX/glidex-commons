@@ -991,6 +991,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glidex-ops"
+version = "0.2.0"
+dependencies = [
+ "glidex-raftstore",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "glidex-raftstore"
 version = "0.2.0"
 dependencies = [

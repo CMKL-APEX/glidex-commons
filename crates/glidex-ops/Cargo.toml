@@ -1,0 +1,19 @@
+[package]
+name = "glidex-ops"
+description = "Long operations as records in a glidex-raftstore table: followed by id, cancelled through their spec, changed in one transaction, a retried start answering the running one (spec/34-operations.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Used by glidex's control plane and hyperstor's map service (spec D11),
+# so it depends on nothing of either.
+[dependencies]
+glidex-raftstore.workspace = true
+redb = "5.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
