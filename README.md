@@ -1,7 +1,7 @@
 # glidex-commons
 
 Libraries that [glidex](https://github.com/CMKL-APEX/glidex) and
-[hyperstor](https://github.com/CMKL-APEX/hyperstor) share: five Rust
+[hyperstor](https://github.com/CMKL-APEX/hyperstor) share: six Rust
 crates, one helper binary, and the web UI kit. They moved here from
 glidex, with their history, so that neither project builds from the
 other's repository (hyperstor D356).
@@ -9,6 +9,7 @@ other's repository (hyperstor D356).
 | Crate | What |
 |---|---|
 | `glidex-raftstore` | A replicated redb store on openraft: write sets recorded from transactions, applied as bytes on every member. |
+| `glidex-ops` | Long operations as records in a raftstore table (glidex spec/34-operations.md): changed in one transaction, cancelled through their spec, a retried start answering the running one, older row shapes read through a project's decoder. |
 | `glidex-tls` | HTTPS listeners on every address, self-signed certificates, the client trust shared by CLIs and UIs, Tailscale certificates. |
 | `glidex-trust` | The cluster side of trust with another organization's glidex directory: offers, peer assertions, the feed, directory tokens; a fake directory for tests (`fake`). |
 | `glidex-auth` | Secrets, session and token rules, a Cedar policy engine and OIDC login. |
@@ -30,7 +31,7 @@ these crates are in its own `spec/04-decisions.md`.
 Pin a release tag, the same in every crate of the workspace:
 
 ```toml
-glidex-tls = { git = "https://github.com/CMKL-APEX/glidex-commons", tag = "v0.2.0" }
+glidex-tls = { git = "https://github.com/CMKL-APEX/glidex-commons", tag = "v0.2.1" }
 ```
 
 To try a change here from glidex or hyperstor before it is released,
@@ -60,7 +61,7 @@ dependencies. The kit is type-checked from the repository's root
   requests.
 - While the version is `0.x`, a minor bump (`0.1` → `0.2`) may break the
   API; a patch release doesn't.
-- crates.io: the five library crates are published there (`glidex-authd`
+- crates.io: the six library crates are published there (`glidex-authd`
   isn't: `publish = false`). The `crates.io` workflow packages each one on
   every change without uploading, lists what its package contains and
   fails if the license files are missing. An upload is a manual run from a
@@ -78,7 +79,7 @@ dependencies. The kit is type-checked from the repository's root
    than `refs/tags/vX.Y.Z`.
 4. A reviewer of the `crates-io` environment approves the run, and it
    uploads.
-5. Check the five crates on crates.io at the new version.
+5. Check the six crates on crates.io at the new version.
 6. Move the pins in glidex and hyperstor, in their own pull requests.
 
 The upload uses Trusted Publishing: crates.io accepts the workflow's OIDC
