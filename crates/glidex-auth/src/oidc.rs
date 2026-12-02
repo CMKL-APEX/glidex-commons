@@ -214,6 +214,9 @@ pub struct Start {
 pub struct DeviceStart {
     pub device_code: String,
     pub user_code: String,
+    /// Google's device endpoint names it `verification_url`, from the
+    /// draft RFC 8628 replaced; without the alias its grant never starts.
+    #[serde(alias = "verification_url")]
     pub verification_uri: String,
     #[serde(default)]
     pub verification_uri_complete: Option<String>,
@@ -827,6 +830,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_device_start_reads_the_rfc_name_and_googles() {
+        let rfc: DeviceStart = serde_json::from_str(
+            r#"{"device_code":"d","user_code":"U","verification_uri":"https://idp.example/device","expires_in":600}"#,
+        )
+        .unwrap();
+        assert_eq!(rfc.verification_uri, "https://idp.example/device");
+        assert_eq!(rfc.interval, 5);
+        let google: DeviceStart = serde_json::from_str(
+            r#"{"device_code":"d","user_code":"U","verification_url":"https://www.google.com/device","expires_in":1800,"interval":5}"#,
+        )
+        .unwrap();
+        assert_eq!(google.verification_uri, "https://www.google.com/device");
+    }
 
     #[test]
     fn return_to_is_same_site_only() {
