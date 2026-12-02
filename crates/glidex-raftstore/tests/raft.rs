@@ -152,25 +152,38 @@ async fn a_lagging_learner_catches_up_from_a_snapshot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn membership_changes_under_load() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let mut c = TestCluster::new(3).await;
     let leader = c.leader(&c.ids()).await;
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A slow network, as on a loaded CI runner: each commit takes longer, so
+    // the test asks for progress, not for a number of writes in a given time.
+    c.mesh.set_latency(30, 20);
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicUsize::new(0));
     let writer = {
         let db = c.by_id(leader).db.clone();
-        let stop = stop.clone();
+        let (stop, written) = (stop.clone(), written.clone());
         tokio::task::spawn_blocking(move || {
-            let mut n = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let (mut failed, mut last_err) = (0, None);
+            while !stop.load(Ordering::Relaxed) {
+                let n = written.load(Ordering::Relaxed);
                 let r = db.write(TestOrigin::Api, |tx| -> Result<(), StoreError> {
                     tx.open_table(definition::<Test>(TestTable::Data))?
                         .insert(&format!("w{n}"), b"1".as_slice())?;
                     Ok(())
                 });
-                if r.is_ok() {
-                    n += 1;
+                match r {
+                    Ok(()) => {
+                        written.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        last_err = Some(e);
+                    }
                 }
             }
-            n
+            (failed, last_err)
         })
     };
     // 3 → 5 voters, then back to 3, while the writer runs.
@@ -199,9 +212,22 @@ async fn membership_changes_under_load() {
         )
         .await
         .unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let written = writer.await.unwrap();
-    assert!(written > 10, "the writer made only {written} writes");
+    // Writes keep committing under the new membership.
+    let mark = written.load(Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while written.load(Ordering::Relaxed) < mark + 10 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (failed, last_err) = writer.await.unwrap();
+    let total = written.load(Ordering::Relaxed);
+    assert!(
+        total >= mark + 10,
+        "{} writes committed in 30 s after the changes ({mark} during them); \
+         {failed} failed, the last with {last_err:?}",
+        total - mark
+    );
+    c.mesh.set_latency(0, 0);
     let voters: Vec<u64> = c.by_id(leader).node.voters().into_iter().collect();
     assert_eq!(voters.len(), 3);
     c.converge(&voters, leader).await;
