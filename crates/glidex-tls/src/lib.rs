@@ -290,13 +290,21 @@ pub fn server_config(
     resolver_config(Resolver::new(slot), alpn)
 }
 
+/// The crypto every config here uses: `aws-lc-rs`, offering the hybrid
+/// post-quantum X25519MLKEM768 key exchange first, then X25519, P-256
+/// and P-384 for peers without it (glidex spec/11-security.md
+/// decision 24). For glidex's other TLS configs too.
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// A server config whose certificate `resolver` picks per handshake,
 /// offering `alpn`.
 pub fn resolver_config(
     resolver: Arc<Resolver>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -311,7 +319,7 @@ pub fn resolver_config(
 pub fn certified_key(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String> {
     let certs = load_certs(cert)?;
     let der = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {}", key.display(), e))?;
-    CertifiedKey::from_der(certs, der, &rustls::crypto::ring::default_provider())
+    CertifiedKey::from_der(certs, der, &provider())
         .map(Arc::new)
         .map_err(|e| format!("{} with key {}: {}", cert.display(), key.display(), e))
 }
@@ -326,7 +334,7 @@ pub fn certified_key_pem(pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
         return Err("no certificate".into());
     }
     let key = PrivateKeyDer::from_pem_slice(pem).map_err(|e| format!("key: {e}"))?;
-    CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+    CertifiedKey::from_der(certs, key, &provider())
         .map(Arc::new)
         .map_err(|e| e.to_string())
 }
@@ -866,7 +874,7 @@ impl ClientTls {
         if roots.is_empty() && t.pins.is_empty() && !t.insecure {
             return Err("no trusted CA certificates found (install the system CA bundle or give a certificate file)".into());
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = provider();
         let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -963,7 +971,7 @@ impl Ladder {
             })?;
         let one_shot = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(store),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            provider(),
         )
         .build()
         .map_err(|e| rustls::Error::General(format!("pinned verifier: {e}")))?;
@@ -1228,6 +1236,45 @@ mod tests {
             .unwrap();
         let fp = fingerprint_der(&t.get_ref().1.peer_certificates().unwrap()[0]);
         (fp, t)
+    }
+
+    /// glidex spec/11-security.md decision 24: our server and client agree
+    /// on the hybrid X25519MLKEM768; a client with only the `ring`
+    /// provider, as on a release before, still connects, on X25519.
+    #[tokio::test]
+    async fn handshakes_agree_on_post_quantum_key_exchange() {
+        use rustls::NamedGroup;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (a, ak) = cert_for(tmp.path(), "a", "a.example");
+        let cfg = resolver_config(
+            Resolver::new(CertSlot::new(certified_key(&a, &ak).unwrap())),
+            &[],
+        )
+        .unwrap();
+        let (_, t) = served(&cfg, std::slice::from_ref(&a), "a.example").await;
+        let group =
+            |c: &rustls::ClientConnection| c.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group(t.get_ref().1), NamedGroup::X25519MLKEM768);
+
+        let (c, s) = tokio::io::duplex(1 << 16);
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg.clone());
+        tokio::spawn(async move {
+            let _ = acceptor.accept(s).await;
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(load_certs(&a).unwrap().remove(0)).unwrap();
+        let old = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let t = tokio_rustls::TlsConnector::from(Arc::new(old))
+            .connect(ServerName::try_from("a.example").unwrap(), c)
+            .await
+            .unwrap();
+        assert_eq!(group(t.get_ref().1), NamedGroup::X25519);
     }
 
     /// SNI picks the named slot (any case, trailing dot in the name), and

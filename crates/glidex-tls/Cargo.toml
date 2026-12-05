@@ -11,7 +11,10 @@ repository.workspace = true
 # certificates, the client trust shared by gxctl and the UI, and the
 # node's Tailscale certificates (spec/21-tailscale-tls.md §4.2).
 [dependencies]
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+# The aws-lc-rs provider, offering the hybrid X25519MLKEM768 key exchange
+# first (glidex spec/11-security.md decision 24).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
@@ -38,3 +41,5 @@ test-util = []
 
 [dev-dependencies]
 tempfile = "3"
+# The `ring` provider, as a peer on a release before decision 24.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

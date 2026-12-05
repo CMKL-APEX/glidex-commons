@@ -1033,6 +1033,7 @@ dependencies = [
  "libc",
  "nix",
  "rcgen",
+ "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde_json",
