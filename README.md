@@ -31,7 +31,7 @@ these crates are in its own `spec/04-decisions.md`.
 Pin a release tag, the same in every crate of the workspace:
 
 ```toml
-glidex-tls = { git = "https://github.com/CMKL-APEX/glidex-commons", tag = "v0.2.2" }
+glidex-tls = { git = "https://github.com/CMKL-APEX/glidex-commons", tag = "v0.2.3" }
 ```
 
 To try a change here from glidex or hyperstor before it is released,
