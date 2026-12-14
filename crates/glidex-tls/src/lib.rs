@@ -1263,13 +1263,24 @@ mod tests {
         });
         let mut roots = rustls::RootCertStore::empty();
         roots.add(load_certs(&a).unwrap().remove(0)).unwrap();
-        let old = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        // A release before decision 24: the `ring` provider, X25519 first
+        // as rustls offered it then. rustls 0.23.48 puts secp384r1 first,
+        // and deprecates the provider for having no post-quantum key
+        // exchange, which is what this peer stands for.
+        #[allow(deprecated)]
+        let ring = rustls::crypto::ring::default_provider();
+        let old_provider = rustls::crypto::CryptoProvider {
+            kx_groups: {
+                use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+                vec![X25519, SECP256R1, SECP384R1]
+            },
+            ..ring
+        };
+        let old = rustls::ClientConfig::builder_with_provider(Arc::new(old_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let t = tokio_rustls::TlsConnector::from(Arc::new(old))
             .connect(ServerName::try_from("a.example").unwrap(), c)
             .await
