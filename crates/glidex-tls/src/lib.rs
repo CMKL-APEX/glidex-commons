@@ -291,8 +291,8 @@ pub fn server_config(
 }
 
 /// The crypto every config here uses: `aws-lc-rs`, offering the hybrid
-/// post-quantum X25519MLKEM768 key exchange first, then X25519, P-256
-/// and P-384 for peers without it (glidex spec/11-security.md
+/// post-quantum X25519MLKEM768 key exchange first, then P-384, X25519
+/// and P-256 for peers without it (glidex spec/11-security.md
 /// decision 24). For glidex's other TLS configs too.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -1240,7 +1240,9 @@ mod tests {
 
     /// glidex spec/11-security.md decision 24: our server and client agree
     /// on the hybrid X25519MLKEM768; a client with only the `ring`
-    /// provider, as on a release before, still connects, on X25519.
+    /// provider, as on a release before, still connects, on a classical
+    /// group. Since rustls 0.23.49 the server ranks P-384 above X25519
+    /// whatever the client's order, and asks it to retry with P-384.
     #[tokio::test]
     async fn handshakes_agree_on_post_quantum_key_exchange() {
         use rustls::NamedGroup;
@@ -1285,7 +1287,7 @@ mod tests {
             .connect(ServerName::try_from("a.example").unwrap(), c)
             .await
             .unwrap();
-        assert_eq!(group(t.get_ref().1), NamedGroup::X25519);
+        assert_eq!(group(t.get_ref().1), NamedGroup::secp384r1);
     }
 
     /// SNI picks the named slot (any case, trailing dot in the name), and
