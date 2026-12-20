@@ -1239,8 +1239,8 @@ mod tests {
     }
 
     /// glidex spec/11-security.md decision 24: our server and client agree
-    /// on the hybrid X25519MLKEM768; a client with only the `ring`
-    /// provider, as on a release before, still connects, on a classical
+    /// on the hybrid X25519MLKEM768; a client without post-quantum key
+    /// exchange, as on a release before, still connects, on a classical
     /// group. Since rustls 0.23.49 the server ranks P-384 above X25519
     /// whatever the client's order, and asks it to retry with P-384.
     #[tokio::test]
@@ -1265,18 +1265,15 @@ mod tests {
         });
         let mut roots = rustls::RootCertStore::empty();
         roots.add(load_certs(&a).unwrap().remove(0)).unwrap();
-        // A release before decision 24: the `ring` provider, X25519 first
-        // as rustls offered it then. rustls 0.23.48 puts secp384r1 first,
-        // and deprecates the provider for having no post-quantum key
-        // exchange, which is what this peer stands for.
-        #[allow(deprecated)]
-        let ring = rustls::crypto::ring::default_provider();
+        // A release before decision 24 offered no post-quantum group, and
+        // X25519 first: our provider with only the classical groups, in
+        // that order.
         let old_provider = rustls::crypto::CryptoProvider {
             kx_groups: {
-                use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+                use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
                 vec![X25519, SECP256R1, SECP384R1]
             },
-            ..ring
+            ..rustls::crypto::aws_lc_rs::default_provider()
         };
         let old = rustls::ClientConfig::builder_with_provider(Arc::new(old_provider))
             .with_safe_default_protocol_versions()
