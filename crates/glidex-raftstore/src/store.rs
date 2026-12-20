@@ -188,6 +188,13 @@ pub struct WriteSet<S: Schema> {
     pub ops: Vec<Op<S>>,
 }
 
+/// How openraft logs an entry: its size and origin, not its keys and values.
+impl<S: Schema> std::fmt::Display for WriteSet<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ops from {:?}", self.ops.len(), self.origin)
+    }
+}
+
 /// What a store subscriber is told after each applied write set.
 ///
 /// No `keys` means the tables in `tables` were replaced wholesale (a
@@ -289,8 +296,9 @@ impl<S: Schema> SnapshotView<S> {
 /// Largest write set a replicated store accepts, unless its schema says
 /// otherwise ([`Schema::MAX_WRITE_SET_BYTES`]).
 /// Small enough that an append of [`MAX_APPEND_ENTRIES`] of them reaches a
-/// member within a heartbeat: openraft 0.9 gives each append that long,
-/// and one that never fits is retried for ever (spec/14-clustering.md D24).
+/// member within a heartbeat: openraft 0.9 gave each append that long, and
+/// 0.10 hands it to the transport as the append's deadline (`RPCOption`);
+/// one that never fits is retried for ever (spec/14-clustering.md D24).
 pub const MAX_WRITE_SET_BYTES: usize = 1024 * 1024;
 /// Most entries the leader sends a member in one append.
 pub const MAX_APPEND_ENTRIES: u64 = 4;

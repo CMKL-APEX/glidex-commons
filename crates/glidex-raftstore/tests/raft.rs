@@ -1,5 +1,6 @@
 //! Raft over an in-process mesh with fault injection (spec/14-clustering.md §15).
 
+use glidex_raftstore::openraft::async_runtime::WatchReceiver;
 use glidex_raftstore::store::{StoreError, definition};
 use glidex_raftstore::testing::{Test, TestCluster, TestOrigin, TestTable};
 use std::time::Duration;
@@ -132,11 +133,17 @@ async fn a_lagging_learner_catches_up_from_a_snapshot() {
     node.add_learner(id, "n4").await.unwrap();
     c.converge(&[id], leader).await;
     assert!(
-        node.raft.metrics().borrow().purged.is_some(),
+        node.raft.metrics().borrow_watched().purged.is_some(),
         "the log was never purged, so no snapshot was needed"
     );
     assert!(
-        c.by_id(id).node.raft.metrics().borrow().snapshot.is_some(),
+        c.by_id(id)
+            .node
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .is_some(),
         "the new member installed no snapshot"
     );
     assert!(c.same_data(&[leader, id]), "the new member's data differs");
@@ -461,7 +468,7 @@ async fn the_log_is_trimmed_across_restarts() {
         let raft = c.by_id(id).node.raft.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let m = raft.metrics().borrow().clone();
+            let m = raft.metrics().borrow_watched().clone();
             let last = m.last_log_index.unwrap_or(0);
             let purged = m.purged.map(|l| l.index).unwrap_or(0);
             if last - purged <= keep * 2 {

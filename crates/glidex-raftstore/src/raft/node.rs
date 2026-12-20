@@ -4,8 +4,9 @@
 
 use super::*;
 use crate::store::{Db, Replicator, Schema, StoreError, WriteSet};
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{ClientWriteError, RaftError};
-use openraft::{BasicNode, Config, SnapshotPolicy};
+use openraft::{BasicNode, Config, ReadPolicy, SnapshotPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -63,12 +64,12 @@ async fn trim_log<S: Schema>(raft: Raft<S>, keep: u64) {
 /// stops. Holds the database only while it checks, so a member restarted
 /// in the same process can open it again.
 async fn checkpoint_timer<S: Schema>(raft: Raft<S>, db: std::sync::Weak<Db<S>>) {
-    let rx = raft.metrics();
+    let mut rx = raft.metrics();
     drop(raft);
     let mut tick = tokio::time::interval(crate::store::CHECKPOINT_INTERVAL);
     loop {
         tick.tick().await;
-        if rx.has_changed().is_err() {
+        if stopped(&mut rx) {
             return;
         }
         let Some(db) = db.upgrade() else { return };
@@ -78,6 +79,19 @@ async fn checkpoint_timer<S: Schema>(raft: Raft<S>, db: std::sync::Weak<Db<S>>) 
             tracing::warn!("the state's checkpoint failed: {e}");
         }
     }
+}
+
+/// Whether Raft stopped: its metrics' sender is gone. The receiver of
+/// openraft 0.10 has no `has_changed`; a change it reports here is only
+/// marked seen, and the metrics are read with `borrow_watched`.
+fn stopped<S: Schema>(
+    rx: &mut openraft::type_config::alias::WatchReceiverOf<
+        TypeConfig<S>,
+        openraft::RaftMetrics<TypeConfig<S>>,
+    >,
+) -> bool {
+    use futures_util::FutureExt;
+    matches!(rx.changed().now_or_never(), Some(Err(_)))
 }
 
 /// How often a stall is reported again while it lasts (D30).
@@ -165,17 +179,17 @@ async fn watch_stalls<S: Schema>(
     stalled: Arc<Mutex<Option<SystemTime>>>,
     limit: Duration,
 ) {
-    let rx = raft.metrics();
+    let mut rx = raft.metrics();
     drop(raft);
     let mut w = StallWatch::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
-        if rx.has_changed().is_err() {
+        if stopped(&mut rx) {
             return;
         }
         let v = {
-            let m = rx.borrow();
+            let m = rx.borrow_watched();
             RaftView {
                 applied: m.last_applied.map(|l| l.index),
                 last_log: m.last_log_index,
@@ -264,6 +278,9 @@ impl<S: Schema> ClusterNode<S> {
             purge_batch_size: (settings.log_keep_entries / 10).max(1),
             // So that an append stays within what members take.
             max_payload_entries: crate::store::MAX_APPEND_ENTRIES,
+            // openraft 0.9's retry to an unreachable member: every 500 ms
+            // (0.10 starts at 200 ms and doubles to 1 s).
+            backoff: Some("500ms 500ms 500ms".to_string()),
             ..Default::default()
         };
         let cfg = Arc::new(
@@ -376,16 +393,16 @@ impl<S: Schema> ClusterNode<S> {
     }
 
     pub fn is_leader(&self) -> bool {
-        self.raft.metrics().borrow().current_leader == Some(self.id)
+        self.raft.metrics().borrow_watched().current_leader == Some(self.id)
     }
 
     pub fn leader(&self) -> Option<RaftId> {
-        self.raft.metrics().borrow().current_leader
+        self.raft.metrics().borrow_watched().current_leader
     }
 
     /// The leader's advertise address, if known.
     pub fn leader_addr(&self) -> Option<String> {
-        let m = self.raft.metrics().borrow().clone();
+        let m = self.raft.metrics().borrow_watched().clone();
         let l = m.current_leader?;
         let addr = m
             .membership_config
@@ -452,20 +469,26 @@ impl<S: Schema> ClusterNode<S> {
     pub fn voters(&self) -> BTreeSet<RaftId> {
         self.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
             .collect()
     }
 
+    /// The members that are not voters.
     pub fn learners(&self) -> BTreeSet<RaftId> {
-        self.raft
+        let m = self
+            .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
-            .membership()
-            .learner_ids()
+            .clone();
+        let voters: BTreeSet<RaftId> = m.membership().voter_ids().collect();
+        m.membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| !voters.contains(id))
             .collect()
     }
 
@@ -524,7 +547,7 @@ impl<S: Schema> RaftReplicator<S> {
 impl<S: Schema> Replicator<S> for RaftReplicator<S> {
     fn before_write(&self) -> Result<(), StoreError> {
         let n = &self.node;
-        let m = n.raft.metrics().borrow().clone();
+        let m = n.raft.metrics().borrow_watched().clone();
         if m.current_leader != Some(n.id) {
             return Err(n.not_leader());
         }
@@ -536,7 +559,7 @@ impl<S: Schema> Replicator<S> for RaftReplicator<S> {
         // Not confirmed in time: as good as not the leader; the caller retries.
         let raft = n.raft.clone();
         self.block(
-            async move { raft.ensure_linearizable().await },
+            async move { raft.ensure_linearizable(ReadPolicy::ReadIndex).await },
             self.elections(BARRIER_ELECTIONS),
         )
         .flatten()
@@ -548,7 +571,7 @@ impl<S: Schema> Replicator<S> for RaftReplicator<S> {
 
     fn can_write(&self) -> bool {
         let n = &self.node;
-        let m = n.raft.metrics().borrow().clone();
+        let m = n.raft.metrics().borrow_watched().clone();
         m.current_leader == Some(n.id)
     }
 
