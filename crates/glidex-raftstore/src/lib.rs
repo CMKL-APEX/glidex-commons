@@ -15,6 +15,9 @@
 //! [`store::Schema`]; the formats on disk and on the wire (write sets,
 //! the Raft log, snapshots) depend only on it.
 
+/// The openraft this crate is built on, so that dependents name its types
+/// (metrics, errors, nodes) from the same version.
+pub use openraft;
 pub mod raft;
 pub mod store;
 pub mod testing;

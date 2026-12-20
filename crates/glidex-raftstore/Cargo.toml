@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-openraft = { version = "=0.9.26", features = ["serde", "storage-v2", "generic-snapshot-data"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+openraft-legacy = { version = "=0.10.2", features = ["serde"] }
+openraft-rt-tokio = "=0.10.2"
+futures-util = "0.3"
 redb = "5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,3 +23,8 @@ getrandom = "0.4"
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# The release before, for the tests that 0.9 members and 0.9 logs still
+# interoperate (a cluster is upgraded one member at a time).
+openraft09 = { package = "openraft", version = "=0.9.26", features = ["serde", "storage-v2", "generic-snapshot-data"] }

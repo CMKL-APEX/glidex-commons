@@ -1,15 +1,22 @@
 //! Raft over a [`Transport`]: the application's (glidex: HTTPS with mutual
 //! TLS, `cluster::net`), or an in-process router with fault injection in
 //! tests ([`crate::testing`]).
+//!
+//! The messages are JSON, in openraft 0.9's layout, so that members of
+//! either version work together while a cluster is upgraded one member at a
+//! time: an append is answered with 0.9's `AppendEntriesResponse`, and a
+//! peer's error is only reported, as text, since openraft's error types
+//! changed shape (glidex-commons' `tests/openraft09.rs`).
 
 use super::types::*;
 use crate::store::Schema;
 use openraft::BasicNode;
-use openraft::error::{Fatal, NetworkError, RPCError, RaftError, StreamingError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -91,14 +98,23 @@ impl<S: Schema> RaftNetworkFactory<TypeConfig<S>> for NetworkFactory<S> {
     }
 }
 
-type Reply<T> = Result<T, RaftError<RaftId>>;
+/// A peer's answer: `{"Ok": reply}` or `{"Err": error}`, as openraft 0.9
+/// members send it. The error is taken as text, whatever its shape.
+type Reply<T> = Result<T, serde_json::Value>;
+
+/// What a peer's error is reported as: openraft 0.10 has a remote error
+/// (a stopped or failed member) reported as unreachable, so that the
+/// leader backs off from it.
+fn remote(target: RaftId, e: serde_json::Value) -> String {
+    format!("member {target} answered with an error: {e}")
+}
 
 impl<S: Schema> Peer<S> {
     async fn rpc<Req: Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         rpc: Rpc,
         req: &Req,
-    ) -> Result<Resp, RPCError<RaftId, BasicNode, RaftError<RaftId>>> {
+    ) -> Result<Resp, RPCError<TypeConfig<S>>> {
         let body = serde_json::to_vec(req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         let out = self
             .transport
@@ -107,36 +123,46 @@ impl<S: Schema> Peer<S> {
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         let reply: Reply<Resp> =
             serde_json::from_slice(&out).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        reply.map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        reply.map_err(|e| RPCError::Unreachable(Unreachable::from_string(remote(self.target, e))))
     }
 }
 
-impl<S: Schema> RaftNetwork<TypeConfig<S>> for Peer<S> {
+impl<S: Schema> RaftNetworkV2<TypeConfig<S>> for Peer<S> {
+    type SnapshotData = SnapshotHandle<S>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig<S>>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<RaftId>, RPCError<RaftId, BasicNode, RaftError<RaftId>>> {
-        self.rpc(Rpc::Append, &rpc).await
+    ) -> Result<AppendResult<TypeConfig<S>>, RPCError<TypeConfig<S>>> {
+        let (prev, last) = (rpc.prev_log_id, rpc.last_log_id());
+        let reply: AppendEntriesResponse<TypeConfig<S>> = self.rpc(Rpc::Append, &rpc).await?;
+        // A conflict at no previous entry can't be: every log matches
+        // there. Refused rather than taken on trust.
+        if reply.is_conflict() && prev.is_none() {
+            return Err(RPCError::Network(NetworkError::from_string(format!(
+                "member {} reported a conflict before its first entry",
+                self.target
+            ))));
+        }
+        Ok(reply.into_append_result(prev, last))
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<RaftId>,
+        rpc: VoteRequest<TypeConfig<S>>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<RaftId>, RPCError<RaftId, BasicNode, RaftError<RaftId>>> {
+    ) -> Result<VoteResponse<TypeConfig<S>>, RPCError<TypeConfig<S>>> {
         self.rpc(Rpc::Vote, &rpc).await
     }
 
     async fn full_snapshot(
         &mut self,
         vote: Vote,
-        snapshot: openraft::Snapshot<TypeConfig<S>>,
-        _cancel: impl Future<Output = openraft::error::ReplicationClosed>
-        + openraft::OptionalSend
-        + 'static,
+        snapshot: Snapshot<S>,
+        _cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         _option: RPCOption,
-    ) -> Result<SnapshotResponse<RaftId>, StreamingError<TypeConfig<S>, Fatal<RaftId>>> {
+    ) -> Result<SnapshotResponse<TypeConfig<S>>, StreamingError<TypeConfig<S>>> {
         let view = snapshot.snapshot.view.ok_or_else(|| {
             StreamingError::Network(NetworkError::new(&TransportError(
                 "snapshot has no data".into(),
@@ -145,12 +171,10 @@ impl<S: Schema> RaftNetwork<TypeConfig<S>> for Peer<S> {
         let mut nonce = [0u8; 6];
         getrandom::fill(&mut nonce).expect("system randomness");
         // Unique per send: a retry must not trample a transfer still in flight.
-        let path = self.dir.join(format!(
-            "send-{}-{}-{}.snap",
-            self.target,
-            snapshot.meta.snapshot_id,
-            hex(&nonce)
-        ));
+        let at = snapshot.meta.last_log_id.map_or(0, |l| l.index);
+        let path = self
+            .dir
+            .join(format!("send-{}-{at}-{}.snap", self.target, hex(&nonce)));
         let out = path.clone();
         // One read transaction, streamed to a file: bounded by disk, not memory.
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -173,10 +197,10 @@ impl<S: Schema> RaftNetwork<TypeConfig<S>> for Peer<S> {
             .await;
         let _ = std::fs::remove_file(&path);
         let reply = reply.map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
-        let reply: Result<SnapshotResponse<RaftId>, Fatal<RaftId>> = serde_json::from_slice(&reply)
+        let reply: Reply<SnapshotResponse<TypeConfig<S>>> = serde_json::from_slice(&reply)
             .map_err(|e| StreamingError::Network(NetworkError::new(&e)))?;
         reply.map_err(|e| {
-            StreamingError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+            StreamingError::Unreachable(Unreachable::from_string(remote(self.target, e)))
         })
     }
 }
@@ -194,10 +218,17 @@ impl<S: Schema> RaftService<S> {
             Rpc::Append => {
                 let req: AppendEntriesRequest<TypeConfig<S>> =
                     serde_json::from_slice(body).map_err(err)?;
-                serde_json::to_vec(&self.raft.append_entries(req).await).map_err(err)
+                // Answered in openraft 0.9's layout, which members of
+                // either version read.
+                let reply = self
+                    .raft
+                    .append_entries(req)
+                    .await
+                    .map(AppendEntriesResponse::<TypeConfig<S>>::from);
+                serde_json::to_vec(&reply).map_err(err)
             }
             Rpc::Vote => {
-                let req: VoteRequest<RaftId> = serde_json::from_slice(body).map_err(err)?;
+                let req: VoteRequest<TypeConfig<S>> = serde_json::from_slice(body).map_err(err)?;
                 serde_json::to_vec(&self.raft.vote(req).await).map_err(err)
             }
         }
@@ -211,12 +242,12 @@ impl<S: Schema> RaftService<S> {
     ) -> Result<Vec<u8>, TransportError> {
         let err = |e: serde_json::Error| TransportError(e.to_string());
         let h: SnapshotHeader = serde_json::from_slice(header).map_err(err)?;
-        let snapshot = openraft::Snapshot {
+        let snapshot = Snapshot::<S> {
             meta: h.meta,
-            snapshot: Box::new(SnapshotHandle {
+            snapshot: SnapshotHandle {
                 view: None,
                 file: Some(data),
-            }),
+            },
         };
         let res = self.raft.install_full_snapshot(h.vote, snapshot).await;
         serde_json::to_vec(&res).map_err(err)

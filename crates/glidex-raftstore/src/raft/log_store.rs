@@ -4,7 +4,7 @@
 
 use super::types::*;
 use crate::store::Schema;
-use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
+use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -99,7 +99,7 @@ impl<S: Schema> LogStore<S> {
     pub fn scan_file(
         path: &Path,
         from: u64,
-        mut f: impl FnMut(u64, usize, openraft::Entry<TypeConfig<S>>),
+        mut f: impl FnMut(u64, usize, Entry<S>),
     ) -> Result<(), StorageError> {
         let db = s(redb::Database::open(path))?;
         let txn = s(db.begin_read())?;
@@ -117,7 +117,7 @@ impl<S: Schema> RaftLogReader<TypeConfig<S>> for LogStore<S> {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + openraft::OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<openraft::Entry<TypeConfig<S>>>, StorageError> {
+    ) -> Result<Vec<Entry<S>>, StorageError> {
         let db = self.db.clone();
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         tokio::task::spawn_blocking(move || {
@@ -133,6 +133,10 @@ impl<S: Schema> RaftLogReader<TypeConfig<S>> for LogStore<S> {
         .await
         .map_err(io_err)?
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, StorageError> {
+        self.kv(VOTE)
+    }
 }
 
 impl<S: Schema> RaftLogStorage<TypeConfig<S>> for LogStore<S> {
@@ -144,7 +148,7 @@ impl<S: Schema> RaftLogStorage<TypeConfig<S>> for LogStore<S> {
         let t = s(txn.open_table(LOG))?;
         let last = match s(t.last())? {
             Some((_, v)) => {
-                let e: openraft::Entry<TypeConfig<S>> = s(serde_json::from_slice(v.value()))?;
+                let e: Entry<S> = s(serde_json::from_slice(v.value()))?;
                 Some(e.log_id)
             }
             None => last_purged_log_id,
@@ -166,10 +170,6 @@ impl<S: Schema> RaftLogStorage<TypeConfig<S>> for LogStore<S> {
             .map_err(io_err)?
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote>, StorageError> {
-        self.kv(VOTE)
-    }
-
     async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), StorageError> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.set_kv(COMMITTED, committed.as_ref()))
@@ -184,10 +184,10 @@ impl<S: Schema> RaftLogStorage<TypeConfig<S>> for LogStore<S> {
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<TypeConfig<S>>,
+        callback: IOFlushed<TypeConfig<S>>,
     ) -> Result<(), StorageError>
     where
-        I: IntoIterator<Item = openraft::Entry<TypeConfig<S>>> + openraft::OptionalSend,
+        I: IntoIterator<Item = Entry<S>> + openraft::OptionalSend,
         I::IntoIter: openraft::OptionalSend,
     {
         let rows: Vec<(u64, Vec<u8>)> = entries
@@ -210,24 +210,26 @@ impl<S: Schema> RaftLogStorage<TypeConfig<S>> for LogStore<S> {
         .map_err(io_err)?;
         match res {
             Ok(()) => {
-                callback.log_io_completed(Ok(()));
+                callback.io_completed(Ok(()));
                 Ok(())
             }
             Err(e) => {
-                callback.log_io_completed(Err(std::io::Error::other(e.clone())));
+                callback.io_completed(Err(std::io::Error::other(e.clone())));
                 Err(io_err(e))
             }
         }
     }
 
-    async fn truncate(&mut self, log_id: LogId) -> Result<(), StorageError> {
+    /// Keep the log up to and including `last_log_id`, and drop the rest.
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), StorageError> {
+        let from = last_log_id.map_or(0, |l| l.index + 1);
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let txn = s(db.begin_write())?;
             {
                 // An entry that can't be read fails the truncate: skipping
                 // it would leave a conflicting entry in the log.
-                s(s(txn.open_table(LOG))?.retain_in(log_id.index.., |_, _| false))?;
+                s(s(txn.open_table(LOG))?.retain_in(from.., |_, _| false))?;
             }
             s(txn.commit())
         })
@@ -279,8 +281,14 @@ mod tests {
     fn scan_file_reads_entries_from_an_index() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.redb");
-        let entry = |i: u64| openraft::Entry::<TypeConfig<Test>> {
-            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i),
+        let entry = |i: u64| Entry::<Test> {
+            log_id: LogId::new(
+                LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                i,
+            ),
             payload: openraft::EntryPayload::Normal(WriteSet {
                 format: WRITE_SET_FORMAT,
                 origin: TestOrigin::Api,
@@ -316,7 +324,15 @@ mod tests {
     async fn purge_and_truncate_remove_exactly_their_ranges() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = LogStore::<Test>::open(&dir.path().join("log.redb")).unwrap();
-        let id = |i: u64| openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+        let id = |i: u64| {
+            LogId::new(
+                LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                i,
+            )
+        };
         {
             let txn = store.db.begin_write().unwrap();
             {
@@ -335,10 +351,10 @@ mod tests {
         store.purge(id(3)).await.unwrap();
         assert_eq!(keys(&store), (4..=10).collect::<Vec<_>>());
         assert_eq!(store.kv::<LogId>(PURGED).unwrap(), Some(id(3)));
-        store.truncate(id(8)).await.unwrap();
+        store.truncate_after(Some(id(7))).await.unwrap();
         assert_eq!(keys(&store), (4..=7).collect::<Vec<_>>());
         // Past either end: nothing more to remove.
-        store.truncate(id(20)).await.unwrap();
+        store.truncate_after(Some(id(19))).await.unwrap();
         store.purge(id(3)).await.unwrap();
         assert_eq!(keys(&store), (4..=7).collect::<Vec<_>>());
     }

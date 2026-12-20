@@ -11,25 +11,58 @@ pub type RaftId = u64;
 /// openraft's type configuration for a store of schema `S`: entries are
 /// [`WriteSet`]s, snapshots are views of the database. Written out rather
 /// than with `declare_raft_types!`, which can't take a type parameter.
+///
+/// The types are openraft 0.10's defaults, which store and send what 0.9's
+/// did: the leader id that lets a term have several candidates
+/// (`leader_id_adv`, 0.9's default), the majority membership, and entries
+/// and votes in 0.9's serde layout (glidex-commons' `tests/openraft09.rs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TypeConfig<S: Schema>(PhantomData<S>);
+
+/// Who leads a term (openraft 0.9's `LeaderId<u64>`).
+pub type LeaderId = openraft::impls::leader_id_adv::LeaderId<u64, RaftId>;
+/// The leader id a log id carries; for `leader_id_adv` the leader id itself.
+pub type CommittedLeaderId = openraft::vote::leader_id_adv::CommittedLeaderId<u64, RaftId>;
+pub type Membership = openraft::Membership<RaftId, openraft::BasicNode>;
+pub type StoredMembership = openraft::StoredMembership<CommittedLeaderId, Membership>;
+/// A log entry of a store of schema `S`.
+pub type Entry<S> = openraft::Entry<CommittedLeaderId, EntryPayload<S>>;
+pub type EntryPayload<S> = openraft::EntryPayload<WriteSet<S>, Membership>;
 
 impl<S: Schema> openraft::RaftTypeConfig for TypeConfig<S> {
     type D = WriteSet<S>;
     type R = ();
     type NodeId = RaftId;
     type Node = openraft::BasicNode;
-    type Entry = openraft::Entry<TypeConfig<S>>;
-    type SnapshotData = SnapshotHandle<S>;
-    type AsyncRuntime = openraft::TokioRuntime;
-    type Responder = openraft::impls::OneshotResponder<TypeConfig<S>>;
+    type Term = u64;
+    type LeaderId = LeaderId;
+    type Vote = Vote;
+    type Membership = Membership;
+    type MembershipEdit = openraft::ChangeMembers<RaftId, openraft::BasicNode>;
+    type Payload = EntryPayload<S>;
+    type Entry = Entry<S>;
+    type AsyncRuntime = openraft_rt_tokio::TokioRuntime;
+    type Responder<T>
+        = openraft::impls::ProgressResponder<Self, T>
+    where
+        T: openraft::OptionalSend + 'static;
+    type Batch<T>
+        = openraft::impls::InlineBatch<T>
+    where
+        T: openraft::OptionalSend + 'static;
+    type ErrorSource = openraft::impls::BoxedErrorSource;
 }
 
-pub type Raft<S> = openraft::Raft<TypeConfig<S>>;
-pub type Vote = openraft::Vote<RaftId>;
-pub type LogId = openraft::LogId<RaftId>;
-pub type SnapshotMeta = openraft::SnapshotMeta<RaftId, openraft::BasicNode>;
-pub type StorageError = openraft::StorageError<RaftId>;
+pub type Raft<S> = openraft::Raft<TypeConfig<S>, super::StateMachine<S>>;
+pub type Vote = openraft::Vote<LeaderId>;
+pub type LogId = openraft::LogId<CommittedLeaderId>;
+pub type SnapshotMeta = openraft::SnapshotMeta<CommittedLeaderId, Membership>;
+/// A snapshot of a store of schema `S`: its position, and a view of the
+/// database or the file it was received in.
+pub type Snapshot<S> = openraft::Snapshot<CommittedLeaderId, Membership, SnapshotHandle<S>>;
+/// What the log and the state machine fail with: openraft 0.10's storage
+/// traits return `std::io::Error`, and openraft adds the context.
+pub type StorageError = std::io::Error;
 
 /// Snapshot data (§6.2): never a copy of the database held in memory.
 ///
@@ -63,7 +96,5 @@ impl<S: Schema> std::fmt::Debug for SnapshotHandle<S> {
 }
 
 pub fn io_err(e: impl std::fmt::Display) -> StorageError {
-    StorageError::IO {
-        source: openraft::StorageIOError::write(&std::io::Error::other(e.to_string())),
-    }
+    std::io::Error::other(e.to_string())
 }

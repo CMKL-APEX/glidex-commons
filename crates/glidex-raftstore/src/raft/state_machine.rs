@@ -8,8 +8,8 @@ use super::types::*;
 use crate::store::{
     Db, LAST_APPLIED, LAST_MEMBERSHIP, Schema, StoreError, WRITE_SET_FORMAT, WriteSet, definition,
 };
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot};
-use openraft::{EntryPayload, StoredMembership};
+use futures_util::TryStreamExt;
+use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,9 +54,7 @@ impl<S: Schema> StateMachine<S> {
         }
     }
 
-    fn position(
-        &self,
-    ) -> Result<(Option<LogId>, StoredMembership<RaftId, openraft::BasicNode>), StorageError> {
+    fn position(&self) -> Result<(Option<LogId>, StoredMembership), StorageError> {
         let view = s(self.db.snapshot_view())?;
         let applied = match &view.last_applied {
             Some(b) => Some(s(serde_json::from_slice::<LogId>(b))?),
@@ -69,7 +67,7 @@ impl<S: Schema> StateMachine<S> {
         Ok((applied, membership))
     }
 
-    fn snapshot_now(&self) -> Result<Option<Snapshot<TypeConfig<S>>>, StorageError> {
+    fn snapshot_now(&self) -> Result<Option<Snapshot<S>>, StorageError> {
         let view = s(self.db.snapshot_view())?;
         // openraft may purge the log up to the position reported here: the
         // state must be durable that far first, or a crash would leave it
@@ -85,16 +83,15 @@ impl<S: Schema> StateMachine<S> {
             None => StoredMembership::default(),
         };
         let meta = SnapshotMeta {
-            snapshot_id: format!("{}-{}", last_log_id.leader_id, last_log_id.index),
             last_log_id: Some(last_log_id),
             last_membership,
         };
         Ok(Some(Snapshot {
             meta,
-            snapshot: Box::new(SnapshotHandle {
+            snapshot: SnapshotHandle {
                 view: Some(view),
                 file: None,
-            }),
+            },
         }))
     }
 }
@@ -102,36 +99,41 @@ impl<S: Schema> StateMachine<S> {
 pub struct Builder<S: Schema>(StateMachine<S>);
 
 impl<S: Schema> RaftSnapshotBuilder<TypeConfig<S>> for Builder<S> {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig<S>>, StorageError> {
+    type SnapshotData = SnapshotHandle<S>;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot<S>, StorageError> {
         // A snapshot is a view of the live database (§6.2): there is nothing
         // to build ahead of time, so this only records a position.
         match self.0.snapshot_now()? {
             Some(sn) => Ok(sn),
             None => Ok(Snapshot {
                 meta: SnapshotMeta::default(),
-                snapshot: Box::new(SnapshotHandle::default()),
+                snapshot: SnapshotHandle::default(),
             }),
         }
     }
 }
 
 impl<S: Schema> RaftStateMachine<TypeConfig<S>> for StateMachine<S> {
+    type SnapshotData = SnapshotHandle<S>;
     type SnapshotBuilder = Builder<S>;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId>, StoredMembership<RaftId, openraft::BasicNode>), StorageError> {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), StorageError> {
         self.position()
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<()>, StorageError>
+    /// The entries openraft hands over together are one transaction (D32);
+    /// each proposer is answered once that transaction is committed.
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), StorageError>
     where
-        I: IntoIterator<Item = openraft::Entry<TypeConfig<S>>> + openraft::OptionalSend,
-        I::IntoIter: openraft::OptionalSend,
+        Strm: futures_util::Stream<Item = Result<EntryResponder<TypeConfig<S>>, std::io::Error>>
+            + Unpin
+            + openraft::OptionalSend,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
+        let (entries, responders): (Vec<_>, Vec<_>) =
+            entries.try_collect::<Vec<_>>().await?.into_iter().unzip();
         let Some(last) = entries.last().map(|e| e.log_id) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let (db, checkpointed) = (self.db.clone(), self.checkpointed);
         tokio::task::spawn_blocking(move || {
@@ -147,9 +149,9 @@ impl<S: Schema> RaftStateMachine<TypeConfig<S>> for StateMachine<S> {
                     ops: Vec::new(),
                 };
                 let ws = match e.payload {
-                    EntryPayload::Blank => system(),
-                    EntryPayload::Normal(ws) => ws,
-                    EntryPayload::Membership(m) => {
+                    openraft::EntryPayload::Blank => system(),
+                    openraft::EntryPayload::Normal(ws) => ws,
+                    openraft::EntryPayload::Membership(m) => {
                         membership = Some(StoredMembership::new(Some(e.log_id), m));
                         system()
                     }
@@ -176,24 +178,24 @@ impl<S: Schema> RaftStateMachine<TypeConfig<S>> for StateMachine<S> {
             } else {
                 s(db.apply_batch(batch, also))?;
             }
-            Ok(vec![(); n])
+            Ok::<_, StorageError>(())
         })
         .await
-        .map_err(io_err)?
+        .map_err(io_err)??;
+        for r in responders.into_iter().flatten() {
+            r.send(());
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         Builder(self.clone())
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotHandle<S>>, StorageError> {
-        Ok(Box::new(SnapshotHandle::default()))
-    }
-
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta,
-        snapshot: Box<SnapshotHandle<S>>,
+        snapshot: SnapshotHandle<S>,
     ) -> Result<(), StorageError> {
         let path = snapshot
             .file
@@ -226,9 +228,7 @@ impl<S: Schema> RaftStateMachine<TypeConfig<S>> for StateMachine<S> {
         .map_err(io_err)?
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig<S>>>, StorageError> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<S>>, StorageError> {
         self.snapshot_now()
     }
 }
