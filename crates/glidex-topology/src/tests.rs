@@ -311,6 +311,119 @@ fn a_port_has_the_addresses_of_every_master_up_its_chain() {
     assert_eq!(host.ports[0].addresses, vec![addrs[0].1.clone()]);
 }
 
+/// A GID entry under the bond's RDMA port: `gid` as sysfs writes it.
+fn gid_entry(s: &Sys, index: u32, gid: &str, kind: &str, ndev: &str) {
+    let p = "class/infiniband/mlx5_bond_0/ports/1";
+    s.write(&format!("{p}/gids/{index}"), &format!("{gid}\n"));
+    s.write(
+        &format!("{p}/gid_attrs/types/{index}"),
+        &format!("{kind}\n"),
+    );
+    s.write(
+        &format!("{p}/gid_attrs/ndevs/{index}"),
+        &format!("{ndev}\n"),
+    );
+}
+
+#[test]
+fn roce_gids_and_macs() {
+    // #975's layout: the bond under a Linux bridge that is an OVS port, the
+    // host address moved to OVS's internal interface, and a VLAN on the
+    // bond. GIDs are on the bond, the bridge and the VLAN, none on OVS's
+    // internal interface.
+    let s = Sys::hgx();
+    s.write("class/net/enp225s0f0np0/address", "02:00:00:AA:00:01\n");
+    s.write("class/net/bond-apex/address", "02:00:00:AA:00:01\n");
+    s.link("class/net/bond-apex/master", "class/net/br-apex");
+    s.write("class/net/br-apex/address", "02:00:00:aa:00:01\n");
+    s.link("class/net/br-apex/master", "class/net/ovs-system");
+    s.write("class/net/bond-apex.30/address", "02:00:00:aa:00:01\n");
+    s.write(
+        "class/net/ibp12s0/address",
+        "00:00:10:87:fe:80:00:00:00:00:00:00:0c:42:a1:03:00:55:5c:1e\n",
+    );
+    let v4 = |a: &str| format!("0000:0000:0000:0000:0000:ffff:{a}");
+    let zero = "0000:0000:0000:0000:0000:0000:0000:0000";
+    let ll = "fe80:0000:0000:0000:0000:00ff:fe00:0001";
+    gid_entry(&s, 0, ll, "IB/RoCE v1", "bond-apex");
+    gid_entry(&s, 1, ll, "RoCE v2", "bond-apex");
+    // Holes: the kernel answers EINVAL for an empty entry's attributes.
+    s.write(
+        "class/infiniband/mlx5_bond_0/ports/1/gids/2",
+        &format!("{zero}\n"),
+    );
+    gid_entry(&s, 4, &v4("c000:020a"), "IB/RoCE v1", "br-apex");
+    gid_entry(&s, 5, &v4("c000:020a"), "RoCE v2", "br-apex");
+    gid_entry(&s, 9, &v4("c633:641e"), "RoCE v2", "bond-apex.30");
+    // An entry whose type can't be read is skipped.
+    s.write(
+        "class/infiniband/mlx5_bond_0/ports/1/gids/12",
+        &format!("{}\n", v4("c633:641f")),
+    );
+    // A type this crate doesn't know is skipped too.
+    gid_entry(&s, 13, &v4("c633:6420"), "IB", "bond-apex");
+    let host = Host::read_in(&s.root, &[addr("ovsbr-apex", "192.0.2.10", 24)]);
+
+    let eth = &host.ports[0];
+    assert_eq!(eth.mac.as_deref(), Some("02:00:00:aa:00:01"), "lower case");
+    assert!(
+        eth.addresses.is_empty(),
+        "the OVS address isn't on the chain"
+    );
+    let gids = &eth.rdma.as_ref().unwrap().gids;
+    let got: Vec<_> = gids
+        .iter()
+        .map(|g| (g.index, g.gid.to_string(), g.kind, g.ndev.as_str()))
+        .collect();
+    use net::GidKind::{RoceV1, RoceV2};
+    assert_eq!(
+        got,
+        [
+            (0, "fe80::ff:fe00:1".to_string(), RoceV1, "bond-apex"),
+            (1, "fe80::ff:fe00:1".to_string(), RoceV2, "bond-apex"),
+            (4, "192.0.2.10".to_string(), RoceV1, "br-apex"),
+            (5, "192.0.2.10".to_string(), RoceV2, "br-apex"),
+            (9, "198.51.100.30".to_string(), RoceV2, "bond-apex.30"),
+        ]
+    );
+    let br = &gids[3];
+    assert_eq!(br.ndev_mac.as_deref(), Some("02:00:00:aa:00:01"));
+    assert_eq!(br.ndev_master.as_deref(), Some("ovs-system"));
+    assert_eq!(gids[0].ndev_master.as_deref(), Some("br-apex"));
+    assert_eq!(gids[4].ndev_master, None, "the VLAN has no master");
+    assert!(gids[0].gid.is_ipv6() && gids[4].gid.is_ipv4());
+
+    // InfiniBand: the hardware address, and no GID table (gids/0 is the
+    // fabric's, read as the subnet prefix).
+    let ib = &host.ports[1];
+    assert!(ib.mac.as_deref().unwrap().starts_with("00:00:10:87:fe:80"));
+    let r = ib.rdma.as_ref().unwrap();
+    assert!(r.gids.is_empty());
+    assert_eq!(r.subnet_prefix.as_deref(), Some("fe80:0000:0000:0000"));
+
+    // JSON round trip, with the new fields.
+    let json = serde_json::to_string(&host.ports).unwrap();
+    let back: Vec<net::NetPort> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, host.ports);
+    assert!(json.contains(r#""kind":"roce_v2""#), "{json}");
+}
+
+#[test]
+fn json_from_0_3_0_still_reads() {
+    // A port as 0.3.0 wrote it: no `mac`, no `gids`.
+    let old = r#"{"name":"enp225s0f0np0","pci":"0000:e1:00.0",
+        "link_layer":"ethernet","state":"up","speed_mbps":100000,"mtu":9000,
+        "master":"bond-apex","rdma":{"device":"mlx5_bond_0","port":1,
+        "link_layer":"ethernet","state":"ACTIVE","rate_gbps":100},
+        "addresses":[{"addr":"198.51.100.21","prefix":24}]}"#;
+    let p: net::NetPort = serde_json::from_str(old).unwrap();
+    assert_eq!(p.mac, None);
+    assert!(p.rdma.as_ref().unwrap().gids.is_empty());
+    // And a port without them writes neither, so 0.3.0 reads it the same.
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("mac") && !json.contains("gids"), "{json}");
+}
+
 #[test]
 fn reads_this_host() {
     // Whatever the host has, reading it doesn't fail, and every port's PCI
@@ -319,6 +432,12 @@ fn reads_this_host() {
     assert!(!host.numa.is_empty());
     for p in &host.ports {
         assert!(host.function(&p.pci).is_some(), "{} on {}", p.name, p.pci);
+        // GIDs only on RoCE, by index, never all zeros.
+        if let Some(r) = &p.rdma {
+            assert!(r.link_layer == net::LinkLayer::Ethernet || r.gids.is_empty());
+            assert!(r.gids.windows(2).all(|w| w[0].index < w[1].index));
+            assert!(r.gids.iter().all(|g| !g.gid.is_unspecified()));
+        }
     }
 }
 
