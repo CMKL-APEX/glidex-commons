@@ -13,4 +13,5 @@ serde = { version = "1", features = ["derive"] }
 nix = { version = "0.32", features = ["net"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"

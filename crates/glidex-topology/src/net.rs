@@ -1,9 +1,10 @@
 //! Network ports: each physical netdev with its PCI function, link layer,
 //! speed and state, the bond or bridge it belongs to, its RDMA port, and
-//! for InfiniBand the fabric it is on (spec/22-host-topology.md §3.5).
+//! for InfiniBand the fabric it is on, and for RoCE the GID table
+//! (spec/22-host-topology.md §3.5, §3.5.1).
 
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,39 @@ pub struct RdmaPort {
     pub subnet_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sm_lid: Option<u32>,
+    /// RoCE (Ethernet link layer): the GID table's non-empty entries, by
+    /// index. These are the addresses RoCE can use (§3.5.1): a GID for
+    /// each address on the port's netdev and its upper devices (bond,
+    /// bridge, VLAN), none for an OVS bridge's internal interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gids: Vec<Gid>,
+}
+
+/// One RoCE GID table entry (`ports/<n>/gids/<index>` and its
+/// `gid_attrs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gid {
+    pub index: u32,
+    /// The GID as an address; an IPv4-mapped GID is given as IPv4.
+    pub gid: IpAddr,
+    pub kind: GidKind,
+    /// The netdev the GID belongs to (`gid_attrs/ndevs/<index>`).
+    pub ndev: String,
+    /// That netdev's MAC, lower case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndev_mac: Option<String>,
+    /// That netdev's master, if any (`ovs-system` for an OVS port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndev_master: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GidKind {
+    /// `IB/RoCE v1`.
+    RoceV1,
+    /// `RoCE v2`.
+    RoceV2,
 }
 
 /// An address on a port, with its prefix length.
@@ -49,6 +83,10 @@ pub struct NetPort {
     /// Its PCI function.
     pub pci: String,
     pub link_layer: LinkLayer,
+    /// `address`, lower case: the port's MAC (for InfiniBand, its 20-byte
+    /// hardware address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     /// `operstate`: `up`, `down`, …
     pub state: String,
     /// Mb/s, when the link reports one.
@@ -122,6 +160,7 @@ pub fn read(sys: &Path, addresses: &[(String, PortAddr)]) -> Vec<NetPort> {
             .or_else(|| rdma.iter().find(|(_, p, _)| *p == pci))
             .map(|(_, _, r)| r.clone());
         out.push(NetPort {
+            mac: attr(&dir.join("address")).map(|m| m.to_ascii_lowercase()),
             state: attr(&dir.join("operstate")).unwrap_or_default(),
             speed_mbps: attr(&dir.join("speed"))
                 .and_then(|s| s.parse::<i64>().ok())
@@ -207,6 +246,11 @@ fn rdma_ports(sys: &Path) -> Vec<(Option<String>, String, RdmaPort)> {
                 .filter(|_| ib)
                 .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
             let ndev = attr(&pd.join("gid_attrs/ndevs/0"));
+            let gids = if link_layer == LinkLayer::Ethernet {
+                gid_table(sys, &pd)
+            } else {
+                Vec::new()
+            };
             out.push((
                 ndev,
                 pci.clone(),
@@ -218,10 +262,60 @@ fn rdma_ports(sys: &Path) -> Vec<(Option<String>, String, RdmaPort)> {
                     rate_gbps,
                     subnet_prefix,
                     sm_lid,
+                    gids,
                 },
             ));
         }
     }
+    out
+}
+
+/// A RoCE port's GID table: each entry under `gids/` that is not all
+/// zeros and whose type and netdev can be read (the kernel answers
+/// `EINVAL` for an empty one), by index.
+fn gid_table(sys: &Path, port: &Path) -> Vec<Gid> {
+    let attr = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(port.join("gids"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(index) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Some(gid) = attr(&e.path()).and_then(|g| g.parse::<Ipv6Addr>().ok()) else {
+            continue;
+        };
+        if gid.is_unspecified() {
+            continue;
+        }
+        let kind = match attr(&port.join(format!("gid_attrs/types/{index}"))).as_deref() {
+            Some("IB/RoCE v1") => GidKind::RoceV1,
+            Some("RoCE v2") => GidKind::RoceV2,
+            _ => continue,
+        };
+        let Some(ndev) = attr(&port.join(format!("gid_attrs/ndevs/{index}"))) else {
+            continue;
+        };
+        let nd = sys.join("class/net").join(&ndev);
+        out.push(Gid {
+            index,
+            gid: gid.to_ipv4_mapped().map_or(IpAddr::V6(gid), IpAddr::V4),
+            kind,
+            ndev_mac: attr(&nd.join("address")).map(|m| m.to_ascii_lowercase()),
+            ndev_master: std::fs::read_link(nd.join("master"))
+                .ok()
+                .and_then(|l| l.file_name().map(|n| n.to_string_lossy().into_owned())),
+            ndev,
+        });
+    }
+    out.sort_by_key(|g| g.index);
     out
 }
 
